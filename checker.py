@@ -1,6 +1,7 @@
 import os
 import sqlite3
 import logging
+import time
 from datetime import datetime, timezone
 
 import requests
@@ -22,6 +23,7 @@ DB_PATH = os.environ.get("DB_PATH", "/data/permits.db")
 _SEED_TERMS = [t.strip() for t in os.environ.get("SEARCH_TERMS", "solar").split(",") if t.strip()]
 EXACT_MATCH = os.environ.get("EXACT_MATCH", "false").lower() == "true"
 PAGE_SIZE = int(os.environ.get("PAGE_SIZE", "100"))
+PAGE_DELAY = float(os.environ.get("PAGE_DELAY", "1.5"))
 
 # Distinct colors used for the keyword pills/map dots. Index 0..2 preserved
 # for the original solar/fiber/frontier ordering so existing UIs look the same.
@@ -263,12 +265,19 @@ def _build_body(keyword: str, page: int, exact_match: bool = EXACT_MATCH) -> dic
 
 
 def _fetch_page(keyword: str, page: int, exact_match: bool = EXACT_MATCH) -> dict:
-    resp = requests.post(
-        API_URL, json=_build_body(keyword, page, exact_match),
-        headers=_HEADERS, timeout=30,
-    )
-    resp.raise_for_status()
-    return resp.json()["Result"]
+    # The portal sometimes answers a burst of requests with 401/429/5xx, so
+    # retry with a backoff before giving up on the page.
+    for attempt in range(4):
+        resp = requests.post(
+            API_URL, json=_build_body(keyword, page, exact_match),
+            headers=_HEADERS, timeout=30,
+        )
+        if resp.status_code in (401, 429) or resp.status_code >= 500:
+            if attempt < 3:
+                time.sleep(5 * (attempt + 1))
+                continue
+        resp.raise_for_status()
+        return resp.json()["Result"]
 
 
 _WATCHED_FIELDS = ("status", "issue_date", "description", "address")
@@ -367,9 +376,12 @@ def run_check() -> int:
 
                 log.info("  page %d/%d — %d new", page, total_pages, page_new)
 
-                if page_new == 0 or page >= total_pages:
+                # Results are sorted by relevance, not date, so a new permit can
+                # land on any page: always read them all (no early stop).
+                if page >= total_pages:
                     break
                 page += 1
+                time.sleep(PAGE_DELAY)
 
             total_new += len(new_permits)
             if new_permits:
