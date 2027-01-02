@@ -5,7 +5,8 @@ from datetime import datetime, timezone, timedelta
 from flask import Flask, render_template_string, jsonify, abort, request
 
 from checker import (
-    add_search_term, delete_search_term, get_search_terms, update_search_term,
+    add_search_term, delete_search_term, describe_run, get_last_run, get_search_terms,
+    update_search_term,
 )
 
 app = Flask(__name__)
@@ -93,6 +94,9 @@ a:hover{text-decoration:underline}
 .star.on{color:#f59e0b}
 .star:hover{color:#f59e0b}
 .star-col{width:32px}
+.notice{border:1px solid;border-radius:.375rem;padding:.75rem 1rem;font-size:.875rem;line-height:1.5;margin-bottom:1.25rem;max-width:860px}
+.notice.failed{color:#991b1b;background:#fef2f2;border-color:#fecaca}
+.notice.partial{color:#92400e;background:#fef3c7;border-color:#fde68a}
 </style>
 </head>
 <body>
@@ -101,8 +105,17 @@ a:hover{text-decoration:underline}
 <h1>Gilroy Building Permits</h1>
 <p class="meta">
   <span id="vis">{{ total }}</span> of {{ total }} permits &nbsp;·&nbsp;
-  Last check: {{ last_run }}
+  Last check: {% if run %}{{ when(run['ran_at']) }} &mdash; {{ run_text }}{% else %}never{% endif %}
 </p>
+{% if run and run['status'] in ('failed', 'partial') %}
+<div class="notice {{ run['status'] }}" role="alert">
+  <strong>{% if run['status'] == 'failed' %}The last check failed.{% else %}The last check only partly worked.{% endif %}</strong>
+  New permits may be missing from this list.<br>
+  {% if run['missed_terms'] %}Search terms missed or not fully read: <strong>{{ run['missed_terms']|join(', ') }}</strong><br>{% endif %}
+  {% if run['error'] %}Reason: {{ run['error'] }}<br>{% endif %}
+  Last check that fully worked: {{ when(run['last_ok_at']) if run['last_ok_at'] else 'none recorded yet' }}
+</div>
+{% endif %}
 <div class="controls">
   <input type="text" id="filter" placeholder="Search…" oninput="go()">
   <select id="kw" onchange="go()">
@@ -194,12 +207,12 @@ def index():
     keywords = [dict(r) for r in conn.execute(
         "SELECT term, enabled FROM search_terms ORDER BY enabled DESC, term ASC"
     ).fetchall()]
-    row = conn.execute("SELECT ran_at FROM runs ORDER BY id DESC LIMIT 1").fetchone()
-    last_run = row[0][:16].replace("T", " ") if row else "never"
     conn.close()
+    run = get_last_run()
     return render_template_string(
         _LIST_HTML, permits=permits, keywords=keywords,
-        total=len(permits), last_run=last_run, kw_color=_kw_color_fn(colors),
+        total=len(permits), run=run, run_text=describe_run(run) if run else "",
+        when=lambda ts: ts[:16].replace("T", " ") + " UTC", kw_color=_kw_color_fn(colors),
         active="list",
     )
 
@@ -494,6 +507,7 @@ td{padding:.55rem .25rem;border-bottom:1px solid #f3f4f6;vertical-align:middle}
     <span id="err" class="err"></span>
   </form>
   <p class="hint">New keywords take effect on the next daily check (or click <a href="#" onclick="runNow(event)">Run check now</a>).</p>
+  <p class="hint" id="run-result" role="status"></p>
 </div>
 
 <div class="card">
@@ -600,10 +614,14 @@ async function del(term){
 
 async function runNow(e){
   e.preventDefault();
-  e.target.textContent = 'Running…';
+  const out = document.getElementById('run-result');
+  out.textContent = 'Running…';
   const r = await fetch('/api/run-check', {method:'POST'});
   const j = await r.json().catch(()=>({}));
-  e.target.textContent = r.ok ? `Done — ${j.new_found ?? 0} new` : 'Failed';
+  const missed = (j.missed_terms || []).join(', ');
+  out.textContent = r.ok
+    ? `Last check: ${j.summary}` + (missed ? `. Search terms missed or not fully read: ${missed}` : '')
+    : 'The check failed';
 }
 
 load();
@@ -664,8 +682,8 @@ def keyword_permit_count(term):
 @app.route("/api/run-check", methods=["POST"])
 def run_check_api():
     from checker import run_check
-    new_found = run_check()
-    return jsonify({"new_found": new_found})
+    run = run_check()
+    return jsonify({**run, "summary": describe_run(run)})
 
 
 # ---------------------------------------------------------------------------
@@ -706,7 +724,7 @@ button.secondary:hover{background:#d1d5db}
 """ + _NAV + """
 <div class="page">
 <h1>Settings</h1>
-<p class="meta">Configure SMTP for alerts on favorited permits. Emails fire after each run-check if any starred permit has a field change.</p>
+<p class="meta">Configure SMTP for alerts on favorited permits. Emails fire after each run-check if any starred permit has a field change. You also get one email when the daily check has not fully worked for two days in a row, and one when it works again.</p>
 
 <div class="card">
   <h2>SMTP / email alerts</h2>
@@ -834,12 +852,17 @@ def stats_json():
     by_kw = {r[0]: r[1] for r in conn.execute(
         "SELECT keyword, count(*) FROM permits GROUP BY keyword"
     ).fetchall()}
-    last_run = conn.execute("SELECT ran_at FROM runs ORDER BY id DESC LIMIT 1").fetchone()
     conn.close()
+    run = get_last_run() or {}
     return jsonify({
         "total": total,
         "geocoded": geocoded,
         "geocode_pending": pending,
         "by_keyword": by_kw,
-        "last_run": last_run[0] if last_run else None,
+        "last_run": run.get("ran_at"),
+        "last_run_status": run.get("status"),
+        "last_run_new_found": run.get("new_found"),
+        "last_run_error": run.get("error"),
+        "last_run_missed_terms": run.get("missed_terms", []),
+        "last_ok_run": run.get("last_ok_at"),
     })

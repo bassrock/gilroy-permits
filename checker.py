@@ -1,6 +1,8 @@
+import json
 import os
 import sqlite3
 import logging
+import threading
 import time
 from datetime import datetime, timezone
 
@@ -65,6 +67,14 @@ def init_db():
                 new_found INTEGER NOT NULL DEFAULT 0
             )
         """)
+        # One row. outage_sent_at is set while the owner has been told about an
+        # outage and not yet told that it is over (see alerts.py).
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS health_alert (
+                id             INTEGER PRIMARY KEY CHECK (id = 1),
+                outage_sent_at TEXT
+            )
+        """)
         conn.execute("""
             CREATE TABLE IF NOT EXISTS search_terms (
                 term        TEXT PRIMARY KEY,
@@ -96,6 +106,10 @@ def init_db():
         _add_column_if_missing(conn, "permits", "lng", "REAL")
         _add_column_if_missing(conn, "permits", "favorite", "INTEGER NOT NULL DEFAULT 0")
         _add_column_if_missing(conn, "search_terms", "exact_match", "INTEGER NOT NULL DEFAULT 0")
+        # Runs recorded before outcomes were tracked stay 'unknown', not failed.
+        _add_column_if_missing(conn, "runs", "status", "TEXT NOT NULL DEFAULT 'unknown'")
+        _add_column_if_missing(conn, "runs", "error", "TEXT")
+        _add_column_if_missing(conn, "runs", "missed_terms", "TEXT")
 
         _bootstrap_search_terms(conn)
 
@@ -277,23 +291,107 @@ def _fetch_page(keyword: str, page: int, exact_match: bool = EXACT_MATCH) -> dic
                 time.sleep(5 * (attempt + 1))
                 continue
         resp.raise_for_status()
-        return resp.json()["Result"]
+        data = resp.json()
+        # The portal can report an error inside an HTTP 200 reply; without this
+        # it would read as "no results".
+        if data.get("Success") is False or not isinstance(data.get("Result"), dict):
+            raise ValueError("portal reply has no usable result")
+        return data["Result"]
 
 
 _WATCHED_FIELDS = ("status", "issue_date", "description", "address")
 
 
-def run_check() -> int:
-    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    total_new = 0
-    favorite_changes: list[dict] = []
-    terms = get_search_terms(enabled_only=True)
-    if not terms:
-        log.warning("No enabled search terms — skipping run.")
-        with get_db() as conn:
-            conn.execute("INSERT INTO runs (ran_at, new_found) VALUES (?,?)", (now, 0))
-        return 0
+# The scheduler thread and the "Run check now" button can overlap. Two runs at once
+# would insert the same permits and could fail on each other, so they take turns.
+_run_lock = threading.Lock()
 
+
+def _safe_reason(exc: Exception) -> str:
+    """Plain words for an error. Never includes the exception's own text, which can
+    hold URLs or proxy credentials; the full text goes to the log only."""
+    if isinstance(exc, requests.HTTPError) and exc.response is not None:
+        return f"the city site answered with error {exc.response.status_code}"
+    if isinstance(exc, requests.Timeout):
+        return "the city site did not answer in time"
+    if isinstance(exc, requests.ConnectionError):
+        return "could not connect to the city site"
+    if isinstance(exc, (ValueError, KeyError, AttributeError)):
+        return "the city site sent a reply that could not be read"
+    return f"unexpected error ({type(exc).__name__})"
+
+
+def run_check() -> dict:
+    """Check every enabled term and record the outcome in `runs`.
+
+    Returns ran_at, status (ok / partial / failed), new_found, error, missed_terms.
+    An unexpected exception is logged and recorded as a failed run, not raised.
+    """
+    with _run_lock:
+        return _run_check()
+
+
+def _run_check() -> dict:
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    run = {
+        "new_found": 0, "pages_read": 0, "terms_done": 0,
+        "missed_terms": [], "problems": [], "favorite_changes": [],
+    }
+    terms: list[dict] = []
+    crashed = False
+    try:
+        terms = get_search_terms(enabled_only=True)
+        if terms:
+            _scan(terms, now, run)
+        else:
+            log.warning("No enabled search terms — skipping run.")
+            run["problems"].append("no search terms are switched on, so nothing was searched")
+    except Exception as exc:
+        log.exception("Permit check stopped early")
+        crashed = True
+        run["missed_terms"] += [t["term"] for t in terms[run["terms_done"]:]
+                                if t["term"] not in run["missed_terms"]]
+        run["problems"].append(f"the check stopped early: unexpected error ({type(exc).__name__})")
+
+    if crashed or (run["missed_terms"] and not run["pages_read"]):
+        status = "failed"
+    elif run["missed_terms"]:
+        status = "partial"
+    else:
+        status = "ok"
+    result = {
+        "ran_at": now,
+        "status": status,
+        "new_found": run["new_found"],
+        "error": "; ".join(run["problems"])[:500] or None,
+        "missed_terms": run["missed_terms"],
+    }
+
+    try:
+        with get_db() as conn:
+            conn.execute(
+                "INSERT INTO runs (ran_at, new_found, status, error, missed_terms)"
+                " VALUES (?,?,?,?,?)",
+                (now, result["new_found"], status, result["error"],
+                 json.dumps(result["missed_terms"])),
+            )
+    finally:
+        # These changes are already saved, so the next run will not see them again.
+        changes = run["favorite_changes"]
+        log.info("Check complete (%s) — %d new total, %d favorite change(s).",
+                 status, result["new_found"], len(changes))
+        if changes:
+            try:
+                from alerts import send_change_digest
+                send_change_digest(changes)
+            except Exception as exc:
+                log.error("Failed to send alert email: %s", exc)
+
+    return result
+
+
+def _scan(terms: list[dict], now: str, run: dict) -> None:
+    """Read every results page of every term, updating `run` as it goes."""
     with get_db() as conn:
         for t in terms:
             keyword = t["term"]
@@ -301,17 +399,22 @@ def run_check() -> int:
             log.info("Checking %r (exact_match=%s)", keyword, exact)
             new_permits = []
             page = 1
+            total_pages = None
 
             while True:
                 try:
                     result = _fetch_page(keyword, page, exact_match=exact)
                 except Exception as exc:
                     log.error("API error on page %d for %r: %s", page, keyword, exc)
+                    where = f" (stopped at page {page} of {total_pages})" if total_pages else ""
+                    run["missed_terms"].append(keyword)
+                    run["problems"].append(f"{keyword}: {_safe_reason(exc)}{where}")
                     break
 
                 entities = result.get("EntityResults") or []
                 total_pages = result.get("TotalPages") or 1
                 page_new = 0
+                page_changes: list[dict] = []
 
                 for e in entities:
                     cid = e.get("CaseId")
@@ -367,13 +470,19 @@ def run_check() -> int:
                             ),
                         )
                         if existing["favorite"]:
-                            favorite_changes.append({
+                            page_changes.append({
                                 "case_id":     cid,
                                 "case_number": existing["case_number"],
                                 "keyword":     keyword,
                                 "diffs":       diffs,
                             })
 
+                # Save page by page: a later failure keeps what was read, and the
+                # write lock is not held while waiting for the portal.
+                conn.commit()
+                run["pages_read"] += 1
+                run["new_found"] += page_new
+                run["favorite_changes"].extend(page_changes)
                 log.info("  page %d/%d — %d new", page, total_pages, page_new)
 
                 # Results are sorted by relevance, not date, so a new permit can
@@ -383,7 +492,7 @@ def run_check() -> int:
                 page += 1
                 time.sleep(PAGE_DELAY)
 
-            total_new += len(new_permits)
+            run["terms_done"] += 1
             if new_permits:
                 log.info("%d new permit(s) for %r:", len(new_permits), keyword)
                 for e in new_permits:
@@ -397,15 +506,31 @@ def run_check() -> int:
             else:
                 log.info("No new permits for %r", keyword)
 
-        conn.execute("INSERT INTO runs (ran_at, new_found) VALUES (?,?)", (now, total_new))
 
-    log.info("Check complete — %d new total, %d favorite change(s).", total_new, len(favorite_changes))
+def get_last_run() -> dict | None:
+    """The latest run in the same shape run_check returns, plus last_ok_at."""
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM runs ORDER BY id DESC LIMIT 1").fetchone()
+        ok = conn.execute("SELECT MAX(ran_at) FROM runs WHERE status = 'ok'").fetchone()[0]
+    if not row:
+        return None
+    return {
+        "ran_at": row["ran_at"],
+        "status": row["status"],
+        "new_found": row["new_found"],
+        "error": row["error"],
+        "missed_terms": json.loads(row["missed_terms"] or "[]"),
+        "last_ok_at": ok,
+    }
 
-    if favorite_changes:
-        try:
-            from alerts import send_change_digest
-            send_change_digest(favorite_changes)
-        except Exception as exc:
-            log.error("Failed to send alert email: %s", exc)
 
-    return total_new
+def describe_run(run: dict) -> str:
+    """One plain sentence for a run, shared by the list page and "Run check now"."""
+    new = run["new_found"]
+    if run["status"] == "ok":
+        return f"{new} new" if not run["error"] else f"{new} new ({run['error']})"
+    if run["status"] == "partial":
+        return f"only partly worked, {new} new found so far"
+    if run["status"] == "failed":
+        return "failed" + (f", {new} new found before it stopped" if new else "")
+    return f"{new} new (not known whether this check fully worked)"
